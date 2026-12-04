@@ -1,0 +1,197 @@
+/* Cove - root service worker. Only proxy traffic is intercepted. */
+importScripts("/uv/uv.bundle.js?v=33");
+importScripts("/uv/uv.config.js?v=33");
+importScripts(__uv$config.sw);
+
+const uv = new UVServiceWorker();
+
+/*
+ * Proxied responses can land in the browser's HTTP cache with the origin's
+ * one-year max-age. This worker keeps a second copy in its own namespace so a
+ * reload can be answered without crossing the tunnel, and so the namespace can
+ * be dropped whole when the cache format changes.
+ */
+const CACHE_NAME = "cove-assets-v33";
+const ASSET_TYPES = new Set([
+  "style",
+  "script",
+  "worker",
+  "sharedworker",
+  "image",
+  "font",
+  "audio",
+  "video",
+  "track",
+  "manifest",
+]);
+const MIN_MAX_AGE = 300; // seconds
+const MAX_ENTRY = 16 * 1024 * 1024; // bytes
+
+self.addEventListener("install", () => {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    (async () => {
+      for (const name of await caches.keys()) {
+        if (name.startsWith("cove-") && name !== CACHE_NAME) {
+          await caches.delete(name);
+        }
+      }
+      await self.clients.claim();
+    })(),
+  );
+});
+
+function maxAgeOf(response) {
+  const control = response.headers.get("cache-control") || "";
+  if (/(?:^|,)\s*(?:no-store|no-cache|private)\b/i.test(control)) return 0;
+  const match = control.match(/max-age=(\d+)/i);
+  return match ? Number(match[1]) : 0;
+}
+
+async function readCache(request) {
+  let cache;
+  let hit;
+  try {
+    cache = await caches.open(CACHE_NAME);
+    hit = await cache.match(request);
+  } catch {
+    return null;
+  }
+  if (!hit) return null;
+
+  const maxAge = Number(hit.headers.get("x-cove-max-age") || "0");
+  const stored = Number(hit.headers.get("x-cove-stored") || "0");
+  const age = (Date.now() - stored) / 1000;
+
+  if (!maxAge || !stored || age > maxAge) {
+    try {
+      await cache.delete(request);
+    } catch {
+      /* cache is best effort */
+    }
+    return null;
+  }
+
+  return hit;
+}
+
+async function writeCache(request, response) {
+  if (!ASSET_TYPES.has(request.destination)) return;
+  if (response.status !== 200) return;
+
+  const maxAge = maxAgeOf(response);
+  if (maxAge < MIN_MAX_AGE) return;
+
+  let blob;
+  try {
+    blob = await response.blob();
+  } catch {
+    return;
+  }
+  if (!blob.size || blob.size > MAX_ENTRY) return;
+
+  const headers = new Headers(response.headers);
+  headers.delete("content-encoding");
+  headers.set("content-length", String(blob.size));
+  headers.set("x-cove-max-age", String(maxAge));
+  headers.set("x-cove-stored", String(Date.now()));
+
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.put(
+      request,
+      new Response(blob, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      }),
+    );
+  } catch {
+    /* quota or a bad entry - keep serving from the network */
+  }
+}
+
+/*
+ * Drop content-encoding and content-length whenever the origin still claims the
+ * body is compressed. A stale content-length cuts the decoded body short and
+ * large stylesheets arrive as a truncated prefix.
+ */
+function clean(response) {
+  if (!response || response.body === null) return response;
+  if (
+    response.status === 204 ||
+    response.status === 205 ||
+    response.status === 206 ||
+    response.status === 304
+  ) {
+    return response;
+  }
+
+  const headers = new Headers(response.headers);
+  if (!headers.has("content-encoding")) return response;
+
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function proxy(event, done) {
+  try {
+    const request = event.request;
+    const get = request.method === "GET";
+    const asset = get && ASSET_TYPES.has(request.destination);
+
+    if (asset) {
+      const hit = await readCache(request);
+      if (hit) return hit;
+    }
+
+    /*
+     * Never rebuild the request here. A rebuilt Request loses its destination
+     * and mode, and Ultraviolet only rewrites HTML when the destination is
+     * document or iframe. Rebuilding a navigation leaves the page unstyled.
+     */
+    const response = clean(await uv.fetch({ request }));
+
+    if (asset && response && response.status === 200 && response.body !== null) {
+      done(writeCache(request, response.clone()));
+    }
+
+    return response;
+  } finally {
+    done();
+  }
+}
+
+self.addEventListener("fetch", (event) => {
+  if (!uv.route(event)) {
+    return;
+  }
+
+  /* waitUntil has to be armed during dispatch, before the proxy awaits the
+   * transport. Resolving this deferred with the cache write keeps the worker
+   * alive until the entry lands. */
+  let settle = () => {};
+  const stored = new Promise((resolve) => {
+    settle = resolve;
+  });
+  event.waitUntil(stored);
+
+  event.respondWith(
+    proxy(event, settle).catch((error) => {
+      console.error("[cove] proxy error", error);
+      return new Response("cove: " + String(error), {
+        status: 502,
+        headers: { "content-type": "text/plain" },
+      });
+    }),
+  );
+});
